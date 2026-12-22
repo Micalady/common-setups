@@ -19,7 +19,10 @@ local manually_installed_servers = {
   "gdshader_lsp",
 }
 
-require("mason").setup()
+-- PATH = "append": a server already installed by the system (Nix, apt,
+-- brew, ...) wins over Mason's copy; Mason only fills in what's missing.
+-- Same behavior on every distro.
+require("mason").setup({ PATH = "append" })
 
 require("mason-lspconfig").setup({
   ensure_installed = servers,

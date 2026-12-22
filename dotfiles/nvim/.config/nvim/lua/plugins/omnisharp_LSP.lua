@@ -29,8 +29,9 @@ local global_json = '/global.json'
 local data_dir = vim.fn.stdpath('data')
 local omnisharp_wd = data_dir .. '/lazy/omnisharp-roslyn'
 local target_file = omnisharp_wd .. global_json
-local dotnet_ver = os.capture('dotnet --version')
-local current_dir = os.capture('pwd')
+-- NOTE: `dotnet --version` runs inside read_write_file(), not here: lazy
+-- loads every file in plugins/ at startup, so a top-level call ran on every
+-- launch (and printed "dotnet: command not found" where dotnet is missing).
 
 -- ---@param plug LazyPlugin
 ---@param plug any
@@ -44,6 +45,7 @@ function M.read_write_file()
   local file = assert(io.open(target_file, 'r'))
   local data = file:read('*all')
   local data_json = vim.json.decode(data)
+  local dotnet_ver = os.capture('dotnet --version')
   local str_part = {}
   for str in string.gmatch(dotnet_ver, "([^%s]+)") do
     table.insert(str_part, str)

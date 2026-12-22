@@ -39,7 +39,9 @@ return {
     -- `setup` on dap, which is a nil value here
     opts = function()
       local dap = require("dap")
-      if not dap.adapters["netcoredbg"] then
+      -- Only register netcoredbg when it's installed; an empty `command`
+      -- makes :checkhealth dap report an error on machines without it.
+      if not dap.adapters["netcoredbg"] and vim.fn.executable("netcoredbg") == 1 then
         require("dap").adapters["netcoredbg"] = {
           type = "executable",
           command = vim.fn.exepath("netcoredbg"),
@@ -84,7 +86,7 @@ return {
       dap.adapters.godot = {
         type = "server",
         host = "127.0.0.1",
-        port,
+        port = port,
       }
 
       dap.configurations.gdscript = {

@@ -177,7 +177,7 @@ export PATH=$PATH:~/.local/scripts
 [[ ! -r "$HOME/.opam/opam-init/init.zsh" ]] || source "$HOME/.opam/opam-init/init.zsh"  > /dev/null 2> /dev/null
 
 [ -f "$HOME/.ghcup/env" ] && . "$HOME/.ghcup/env" # ghcup-env
-. "$HOME/.deno/env"
+[ ! -e /etc/NIXOS ] && . "$HOME/.deno/env" # NixOS Guard
 
 function conda_setup_init {
 # >>> conda initialize >>>

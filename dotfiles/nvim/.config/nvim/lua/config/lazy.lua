@@ -36,4 +36,10 @@ require("lazy").setup({
   install = { colorscheme = { "habamax" } },
   -- automatically check for plugin updates
   checker = { enabled = true },
+  -- No plugin here needs LuaRocks packages (plenary's only one, luassert,
+  -- is bundled). Left on, lazy tries to build Lua + LuaRocks via hererocks,
+  -- which fails without python and readline headers (e.g. on NixOS) and
+  -- loops until "Too many rounds of missing plugins". Re-enable if a plugin
+  -- ever needs a rock.
+  rocks = { enabled = false },
 })
