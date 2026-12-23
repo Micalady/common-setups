@@ -1,0 +1,20 @@
+# disk-smart-long@<disk by-id name>.service - the drive's SMART extended self-test, followed to the end and recorded
+# (disk-burnin.sh smart-long; README.md here). Reads only: the drive tests itself, and the machine stays usable.
+#
+# The instance is the disk's /dev/disk/by-id name (the whole disk, no -partN), passed through systemd-escape: systemd
+# reads "-" in an instance as "/", so the name must arrive escaped (%I gives the script the name back, %i the device).
+#   u="disk-smart-long@$(systemd-escape ata-<model>_<serial>).service"     (ls /dev/disk/by-id)
+#   sudo systemctl start "$u"; systemctl status "$u"; journalctl -fu "$u"
+#   sudo ./disk-burnin.sh status
+[Unit]
+Description=SMART extended self-test of %I
+BindsTo=dev-disk-by\x2did-%i.device
+After=dev-disk-by\x2did-%i.device
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/cragady/common-setups/tasks/disk-check/disk-burnin.sh smart-long %I
+StateDirectory=disk-burnin
+Nice=10
+Restart=no

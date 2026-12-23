@@ -1,0 +1,23 @@
+# disk-badblocks@<partition label>.service - one destructive write-and-read pass over an EMPTY new partition
+# (disk-burnin.sh badblocks; README.md here). It erases the partition. The script refuses any label but the ones it
+# lists (business_storage, home_storage), a mounted partition, one holding any signature, and a disk mid self-test.
+#
+# The instance is the partition's GPT label (no dashes in these labels, so no escaping is needed).
+#   sudo systemctl start disk-badblocks@business_storage.service
+#   systemctl status disk-badblocks@business_storage.service
+#   journalctl -fu disk-badblocks@business_storage.service
+#   sudo ./disk-burnin.sh status
+[Unit]
+Description=Write test (badblocks -w) of the partition labelled %I
+BindsTo=dev-disk-by\x2dpartlabel-%i.device
+After=dev-disk-by\x2dpartlabel-%i.device
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/cragady/common-setups/tasks/disk-check/disk-burnin.sh badblocks %I
+StateDirectory=disk-burnin
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Restart=no

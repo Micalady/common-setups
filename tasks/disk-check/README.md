@@ -1,0 +1,56 @@
+# disk-check: testing a disk before trusting it with long-term storage
+
+`disk-checker.sh` is the original by-hand check; its last note was *"make it a service. Much like the copy job."* This
+folder now does that: the long tests run as systemd services, so a run of a day or more is checked on with
+`systemctl status`, `journalctl` and `disk-burnin.sh status` instead of a terminal left open.
+
+| File | What it does |
+| --- | --- |
+| `disk-burnin.sh` | `smart-long <disk>`, `badblocks <partition label>`, `status`. Each run's record is in `/var/lib/disk-burnin/<instance>/`: `state`, SMART snapshots before and after, the bad-block list and the progress log. |
+| `disk-smart-long@.service` | The drive's SMART extended self-test, followed to the end. Reads only, and the machine stays usable. The instance is the disk's `/dev/disk/by-id` name, passed through `systemd-escape`. |
+| `partition-split.sh` | Splits the free space after a disk's one partition into two equal empty partitions, `business_storage` and `home_storage`. A plan only, unless `--apply`; it saves the partition table first. |
+| `disk-badblocks@.service` | One destructive write-and-read pass (`badblocks -w -t random`) over an EMPTY new partition. The instance is its partition label. |
+
+**What the write test refuses:** any label but `business_storage` and `home_storage`, a mounted partition, one holding
+any filesystem, RAID or LUKS signature, and a disk whose SMART self-test is still running. It erases what it tests, so
+it never runs on a partition that holds data.
+
+**A pass** is a completed test with no bad block and no rise in the SMART attributes that predict failure: reallocated
+(5), reported uncorrectable (187), command timeout (188), pending (197), offline uncorrectable (198), and interface CRC
+errors (199). A rise in 199 usually means the cable, not the disk.
+
+## Install (once, on the machine with the disk)
+
+The units run the scripts from `/home/cragady/common-setups`, like `copy-job`'s.
+
+```sh
+cd ~/common-setups && git pull
+sudo ln -sf ~/common-setups/tasks/disk-check/disk-smart-long@.service /etc/systemd/system/
+sudo ln -sf ~/common-setups/tasks/disk-check/disk-badblocks@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+## The 20 TB disk on limser, in order
+
+`ls /dev/disk/by-id | grep ST20000` gives the disk's name (the one without `-part1`). It holds `retro_archive` (8 TB,
+the game backup area, with data) and about 12 TB unallocated, which becomes business storage and home storage, 6 TB
+each.
+
+1. **SMART extended self-test of the whole disk** (about 27 hours; `retro_archive` is only read):
+   ```sh
+   d=ata-ST20000NT001-3MB101_<serial>
+   u="disk-smart-long@$(systemd-escape "$d").service"
+   sudo systemctl start "$u"
+   systemctl status "$u"; journalctl -fu "$u"; sudo ~/common-setups/tasks/disk-check/disk-burnin.sh status
+   ```
+2. **The two new partitions** once it passes: `sudo ./partition-split.sh "$d"` prints the plan, and `--apply` makes them.
+3. **Write test of each new partition, one at a time** (roughly half a day to a day each at the drive's speed):
+   ```sh
+   sudo systemctl start disk-badblocks@business_storage.service   # then, once it passes:
+   sudo systemctl start disk-badblocks@home_storage.service
+   ```
+4. **Filesystems**, only after both pass: business storage is encrypted (LUKS) with btrfs inside; it holds company
+   data, so its setup lives in SOPIA. Home storage is yours to choose.
+
+Stopping a run: `sudo systemctl stop <unit>`. A stopped write test leaves its partition partly overwritten, which
+doesn't matter, since it held nothing. Run it again from the start.
