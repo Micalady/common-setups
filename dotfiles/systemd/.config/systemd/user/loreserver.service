@@ -1,0 +1,12 @@
+[Unit]
+Description=Lore VCS server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/loreserver
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

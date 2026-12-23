@@ -4,4 +4,5 @@
 *.lnotes.*
 dotfiles/bin/.local/share
 dotfiles/bin/.local/state
+.idea/
 
