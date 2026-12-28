@@ -1,0 +1,23 @@
+# disk-badblocks-disk@<disk by-id name>.service - one destructive write-and-read pass over a whole BLANK disk, for a
+# new disk before it is partitioned (disk-burnin.sh badblocks-disk; README.md here). It erases the disk. The script
+# refuses a disk with any partition, partition table or signature, anything mounted or holding it, and a disk mid
+# self-test. Over 16 TiB it uses 8192-byte blocks (badblocks counts blocks in 32 bits).
+#
+# The instance is the disk's /dev/disk/by-id name, passed through systemd-escape, as for disk-smart-long@.
+#   u="disk-badblocks-disk@$(systemd-escape ata-<model>_<serial>).service"
+#   sudo systemctl start "$u"; systemctl status "$u"; journalctl -fu "$u"
+#   sudo ./disk-burnin.sh status
+[Unit]
+Description=Write test (badblocks -w) of the whole blank disk %I
+BindsTo=dev-disk-by\x2did-%i.device
+After=dev-disk-by\x2did-%i.device
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/cragady/common-setups/tasks/disk-check/disk-burnin.sh badblocks-disk %I
+StateDirectory=disk-burnin
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+Restart=no
