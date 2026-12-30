@@ -20,6 +20,8 @@ it never runs on a partition that holds data.
 
 **Block size:** badblocks counts blocks in 32 bits, so 4096-byte blocks stop at 16 TiB, under a 20 TB disk's 18.2 TiB. The script doubles the block size until the count fits: 8192 for 16 to 32 TiB.
 
+**Interruptions:** a write test runs in segments of 512 GiB (`DISK_BURNIN_SEGMENT_GIB`), each written and read back on its own, and records each one that gets through. A stop, a reboot or Ctrl-C records `interrupted` with the time, the segment and the last progress line. A power cut can't record anything, so `status` reports a `running` that nobody holds as interrupted. Either way, **starting the same service again resumes** at the segment that was cut off: at most one segment (about 1½ hours on a 20 TB disk) is repeated, and every block is still written and read back. A finished test, or a record made with another block size or segment size, is refused. To run a write test over from the start, remove its record (`/var/lib/disk-burnin/<label>` or `<disk>.write`). A SMART test that is interrupted starts the drive's test again, since a power cycle aborts it.
+
 **A pass** is a completed test with no bad block and no rise in the SMART attributes that predict failure: reallocated
 (5), reported uncorrectable (187), command timeout (188), pending (197), offline uncorrectable (198), and interface CRC
 errors (199). A rise in 199 usually means the cable, not the disk.

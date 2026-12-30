@@ -13,12 +13,16 @@
 #
 # The write test refuses anything that is not plainly empty: only the partition labels listed in WRITE_TEST_LABELS,
 # never a mounted partition, never one holding any filesystem, RAID or LUKS signature, and never while a SMART
-# self-test runs on the same disk. The whole-disk test refuses a disk with any partition, any partition table or other
+# self-test runs on the same disk. A test interrupted mid-way is resumed by starting it again (its record must match:
+# the same block size and segments); to start a write test over, remove its record directory. The whole-disk test refuses a disk with any partition, any partition table or other
 # signature, anything mounted or holding it open, and a disk mid self-test: only a disk as blank as it came.
 set -Eeuo pipefail
 
 STATE_ROOT=${DISK_BURNIN_STATE:-/var/lib/disk-burnin}
 POLL_SECONDS=${DISK_BURNIN_POLL:-600}
+# A write test runs in segments of this size, each written then read back on its own, and records each one that passes:
+# an interrupted test (a reboot, a stop, a power cut) resumes at the segment it was in, losing at most one segment.
+SEGMENT_GIB=${DISK_BURNIN_SEGMENT_GIB:-512}
 # The partitions a write test may touch: new, empty ones only. Add a label here deliberately, never by pattern.
 WRITE_TEST_LABELS=(business_storage home_storage)
 # The SMART attributes that say a disk is failing: reallocated sectors (5), reported uncorrectable (187), command
@@ -51,6 +55,26 @@ attrs_steady() { # <state dir>
   return $rose
 }
 
+# A stop (systemctl stop, a reboot, Ctrl-C) records "interrupted", when, and the last progress line, so the record never
+# claims a run that no longer exists. A power cut leaves no chance to write: status() then reports the stale "running"
+# (nothing holds the record's lock), and starting the test again resumes it.
+CUR_ST=""
+on_stop() {
+  [ -n "$CUR_ST" ] || exit 143
+  echo interrupted > "$CUR_ST/state"
+  { echo "at $(date -u +%FT%TZ)"
+    [ -f "$CUR_ST/segment-current" ] && echo "in segment $(( $(cat "$CUR_ST/segment-current") + 1 ))"
+    [ -f "$CUR_ST/badblocks.log" ] && echo "last: $(tail -1 "$CUR_ST/badblocks.log")"
+  } > "$CUR_ST/interrupted"
+  say "interrupted; the record is $CUR_ST (start it again to resume)"
+  exit 143
+}
+# Takes the record's lock for the rest of the run; refuses if another run holds it.
+take_lock() { # <state dir> <name>
+  exec 9> "$1/lock"
+  flock -n 9 || die "a test of $2 is already running (its record is locked)"
+}
+
 # badblocks counts blocks in 32 bits, so a device of 2^32 blocks or more is refused ("Value too large"): 4096-byte blocks
 # reach 16 TiB, and a 20 TB disk is 18.2 TiB. The block size doubles until the count fits (8192 for 16-32 TiB).
 block_size_for() { # <device>
@@ -69,8 +93,14 @@ smart_long() { # <disk by-id name>
   local name=$1 dev=/dev/disk/by-id/$1 st=$STATE_ROOT/$1
   case "$name" in *-part[0-9]*) die "$name is a partition; the SMART test is of the whole disk";; esac
   [ -b "$dev" ] || die "$dev is not a block device (ls /dev/disk/by-id)"
-  mkdir -p "$st"; echo running > "$st/state"; date -u +%FT%TZ > "$st/started"
-  snapshot "$dev" "$st" before
+  mkdir -p "$st"; take_lock "$st" "$name"
+  CUR_ST=$st; trap on_stop TERM INT HUP
+  if [ "$(cat "$st/state" 2>/dev/null)" = interrupted ] || [ "$(cat "$st/state" 2>/dev/null)" = running ]; then
+    say "the last run of $name was interrupted; starting the drive's test again (a power cycle aborts it)"
+  else
+    date -u +%FT%TZ > "$st/started"; snapshot "$dev" "$st" before
+  fi
+  echo running > "$st/state"; rm -f "$st/interrupted"
   if self_test_running "$dev"; then
     say "a self-test is already running on $name; following it"
   else
@@ -105,32 +135,77 @@ bad_blocks() { # <partition label>
   local dev disk sig
   dev=$(readlink -f "$link")
   findmnt -rn -S "$dev" > /dev/null && die "$dev is mounted"
-  sig=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
-  [ -z "$sig" ] || die "$dev holds a $sig signature; a write test would destroy it"
+  # A resumed test's partition holds its own random pattern, so only a new test checks for signatures.
+  if ! resumable "$st"; then
+    sig=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
+    [ -z "$sig" ] || die "$dev holds a $sig signature; a write test would destroy it"
+  fi
   disk=/dev/$(lsblk -no PKNAME "$dev")
   self_test_running "$disk" && die "a SMART self-test is running on $disk; let disk-smart-long finish first"
   write_test "$dev" "$disk" "$st" "$label"
 }
 
-# One random-pattern pass, write then read back, over <device> (destructive; the callers have refused anything in use).
+# True when <state dir> holds a write test that started and did not finish (interrupted, or "running" after a power cut).
+resumable() { # <state dir>
+  [ -f "$1/plan" ] || return 1
+  case "$(cat "$1/state" 2>/dev/null)" in interrupted|running) return 0;; *) return 1;; esac
+}
+
+# One random-pattern pass, write then read back, over <device> (destructive; the callers have refused anything in use),
+# in segments of SEGMENT_GIB: each segment is written and read back on its own, and recorded in segments-done when it
+# is through. Starting it again resumes at the first segment not done; every block is still written and read back once.
 write_test() { # <device> <its disk> <state dir> <name for the record>
-  local dev=$1 disk=$2 st=$3 label=$4 bs
+  local dev=$1 disk=$2 st=$3 label=$4 bs total seg nseg plan i first last rc nbad done_n
+  mkdir -p "$st"; take_lock "$st" "$label"
   bs=$(block_size_for "$dev")
-  mkdir -p "$st"; echo running > "$st/state"; date -u +%FT%TZ > "$st/started"
-  snapshot "$disk" "$st" before
-  say "write test of $label ($dev, ${bs}-byte blocks): one random-pattern pass, write then read back; progress in $st/badblocks.log"
-  # -w writes and reads back (destructive); -t random one pattern; -s progress; -o the bad-block list.
-  local rc
-  set +e
-  badblocks -b "$bs" -c 1024 -w -s -v -t random -o "$st/bad-blocks.txt" "$dev" 2>&1 \
-    | stdbuf -o0 tr '\b' '\n' | grep --line-buffered -v '^[[:space:]]*$' > "$st/badblocks.log"
-  rc=${PIPESTATUS[0]}
-  set -e
+  total=$(( $(blockdev --getsize64 "$dev") / bs ))
+  seg=$(( SEGMENT_GIB * 1073741824 / bs ))
+  nseg=$(( (total + seg - 1) / seg ))
+  plan="block_size=$bs blocks=$total segment_blocks=$seg segments=$nseg"
+  if [ -f "$st/plan" ]; then
+    case "$(cat "$st/state" 2>/dev/null)" in
+      passed|failed) die "the write test of $label already $(cat "$st/state"); remove $st to run it again";;
+    esac
+    [ "$(cat "$st/plan")" = "$plan" ] || die "$st was made with another plan ($(cat "$st/plan")); remove $st to start over"
+    done_n=$(grep -c . "$st/segments-done" 2>/dev/null) || true
+    say "resuming the write test of $label: ${done_n:-0} of $nseg segment(s) already through"
+  else
+    echo "$plan" > "$st/plan"; : > "$st/segments-done"; date -u +%FT%TZ > "$st/started"
+    snapshot "$disk" "$st" before
+  fi
+  CUR_ST=$st; trap on_stop TERM INT HUP
+  echo running > "$st/state"; rm -f "$st/interrupted"
+  say "write test of $label ($dev, ${bs}-byte blocks, $nseg segment(s) of ${SEGMENT_GIB} GiB): random pattern, write then read back; progress in $st/badblocks.log"
+  for (( i = 0; i < nseg; i++ )); do
+    grep -qx "$i" "$st/segments-done" && continue
+    first=$(( i * seg )); last=$(( first + seg - 1 )); [ "$last" -lt "$total" ] || last=$(( total - 1 ))
+    echo "$i" > "$st/segment-current"
+    say "segment $(( i + 1 ))/$nseg: blocks $first-$last"
+    # -w writes and reads back (destructive); -t random one pattern; -s progress; -o the bad-block list;
+    # the last two arguments are the segment's last and first block.
+    set +e
+    badblocks -b "$bs" -c 1024 -w -s -v -t random -o "$st/bad-blocks.$i.txt" "$dev" "$last" "$first" 2>&1 \
+      | stdbuf -o0 tr '\b' '\n' | grep --line-buffered -v '^[[:space:]]*$' > "$st/badblocks.log"
+    rc=${PIPESTATUS[0]}
+    set -e
+    # Killed by a signal the trap did not see (it runs after the pipeline): an interruption, not a disk failure.
+    [ "$rc" -lt 128 ] || on_stop
+    if [ "$rc" != 0 ]; then
+      snapshot "$disk" "$st" after
+      echo failed > "$st/state"; say "FAILED: $label: badblocks exited $rc in segment $(( i + 1 )) ($st/badblocks.log)"; exit 1
+    fi
+    nbad=$(grep -c . "$st/bad-blocks.$i.txt" 2>/dev/null) || true
+    [ "${nbad:-0}" = 0 ] || { echo "$i ${nbad}" >> "$st/segments-bad"; say "segment $(( i + 1 )): ${nbad} bad block(s)"; }
+    echo "$i" >> "$st/segments-done"
+  done
+  rm -f "$st/segment-current"
+  cat "$st"/bad-blocks.*.txt 2>/dev/null > "$st/bad-blocks.txt" || true
   snapshot "$disk" "$st" after
-  local bad=0
-  [ -f "$st/bad-blocks.txt" ] && bad=$(grep -c . "$st/bad-blocks.txt" || true)
-  say "badblocks exited $rc with $bad bad block(s) (block size $bs)"
-  if [ "$rc" = 0 ] && [ "$bad" = 0 ] && attrs_steady "$st"; then
+  local bad
+  bad=$(grep -c . "$st/bad-blocks.txt" 2>/dev/null) || true
+  bad=${bad:-0}
+  say "all $nseg segment(s) through: $bad bad block(s) (block size $bs)"
+  if [ "$bad" = 0 ] && attrs_steady "$st"; then
     echo passed > "$st/state"; say "PASSED: $label"
   else
     attrs_steady "$st" || true
@@ -149,11 +224,15 @@ bad_blocks_disk() { # <disk by-id name>
   local parts sig pt k
   parts=$(lsblk -nro NAME "$dev" | tail -n +2 | wc -l)
   [ "$parts" = 0 ] || die "$dev has $parts partition(s) or other devices on it; the whole-disk test runs only on a blank disk"
-  pt=$(blkid -p -o value -s PTTYPE "$dev" 2>/dev/null || true)
-  [ -z "$pt" ] || die "$dev holds a $pt partition table; the whole-disk test runs only on a blank disk"
-  sig=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
-  [ -z "$sig" ] || die "$dev holds a $sig signature; a write test would destroy it"
-  [ -z "$(wipefs -n "$dev" 2>/dev/null | tail -n +2)" ] || die "wipefs finds signatures on $dev; the whole-disk test runs only on a blank disk"
+  # A resumed test's disk holds its own random pattern, so only a new test checks for signatures; partitions,
+  # mounts and holders are refused either way.
+  if ! resumable "$STATE_ROOT/$name.write"; then
+    pt=$(blkid -p -o value -s PTTYPE "$dev" 2>/dev/null || true)
+    [ -z "$pt" ] || die "$dev holds a $pt partition table; the whole-disk test runs only on a blank disk"
+    sig=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
+    [ -z "$sig" ] || die "$dev holds a $sig signature; a write test would destroy it"
+    [ -z "$(wipefs -n "$dev" 2>/dev/null | tail -n +2)" ] || die "wipefs finds signatures on $dev; the whole-disk test runs only on a blank disk"
+  fi
   findmnt -rn -S "$dev" > /dev/null && die "$dev is mounted"
   k=$(basename "$dev")
   [ -z "$(ls -A "/sys/block/$k/holders" 2>/dev/null)" ] || die "$dev is held by $(ls "/sys/block/$k/holders" | tr '\n' ' ')"
@@ -167,18 +246,30 @@ status() {
   for st in "$STATE_ROOT"/*/; do
     [ -d "$st" ] || continue
     name=$(basename "$st")
-    echo "== $name: $(cat "$st/state" 2>/dev/null || echo unknown), started $(cat "$st/started" 2>/dev/null || echo ?)"
+    local state; state=$(cat "$st/state" 2>/dev/null || echo unknown)
+    # "running" with nobody holding the lock is a run that ended without recording it (a power cut).
+    if [ "$state" = running ] && [ -f "$st/lock" ] && flock -n "$st/lock" true 2>/dev/null; then
+      state="interrupted (no process; the machine likely lost power): start it again to resume"
+    fi
+    echo "== $name: $state, started $(cat "$st/started" 2>/dev/null || echo ?)"
+    [ -f "$st/interrupted" ] && sed 's/^/  interrupted /' "$st/interrupted"
+    if [ -f "$st/plan" ]; then
+      local nd; nd=$(grep -c . "$st/segments-done" 2>/dev/null) || true
+      echo "  segments through: ${nd:-0} of $(sed -n 's/.*segments=\([0-9]*\).*/\1/p' "$st/plan")$([ -f "$st/segment-current" ] && echo ", in segment $(( $(cat "$st/segment-current") + 1 ))")"
+    fi
     if [ -b "/dev/disk/by-id/$name" ]; then
       self_test_running "/dev/disk/by-id/$name" && echo "  running: $(test_progress "/dev/disk/by-id/$name")"
     fi
     [ -f "$st/badblocks.log" ] && echo "  last: $(tail -1 "$st/badblocks.log")"
-    [ -f "$st/bad-blocks.txt" ] && echo "  bad blocks so far: $(grep -c . "$st/bad-blocks.txt" || true)"
+    if compgen -G "$st/bad-blocks.*.txt" > /dev/null; then echo "  bad blocks so far: $(cat "$st"/bad-blocks.*.txt | grep -c . || true)"; fi
     if [ -f "$st/attrs-after.txt" ]; then
       if attrs_steady "$st"; then echo "  key SMART attributes: unchanged"; fi
     fi
   done
 }
 
+# Sourced (tests), only the functions load; run, the command is carried out.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 case "${1:-}" in
   smart-long) smart_long "${2:?usage: disk-burnin.sh smart-long <disk by-id name>}" ;;
   badblocks)  bad_blocks "${2:?usage: disk-burnin.sh badblocks <partition label>}" ;;
