@@ -2,7 +2,8 @@
 # disk-burnin.sh - test a disk before trusting it with long-term storage, as systemd services, so a run of a day or
 # more can be checked on with `systemctl status` and `journalctl` instead of a terminal left open.
 #
-#   disk-burnin.sh smart-long <disk by-id name>     SMART extended self-test of the whole disk (reads only; ~27 h on 20 TB)
+#   disk-burnin.sh smart-long <disk by-id name>     SMART extended self-test of the whole disk (reads only; ~27 h on 20 TB);
+#                                                   ATA (ata-...) or NVMe (nvme-..., a drive that lists Self_Test)
 #   disk-burnin.sh badblocks  <partition label>     one destructive write-and-read pass over an EMPTY partition
 #   disk-burnin.sh badblocks-disk <disk by-id name> the same over a whole BLANK disk (no partition table, nothing on it)
 #   disk-burnin.sh status                           every run's state, progress and SMART attribute changes
@@ -28,6 +29,9 @@ WRITE_TEST_LABELS=(business_storage home_storage)
 # The SMART attributes that say a disk is failing: reallocated sectors (5), reported uncorrectable (187), command
 # timeouts (188), pending sectors (197), offline uncorrectable (198), interface CRC errors (199, usually the cable).
 KEY_ATTRS=(5 187 188 197 198 199)
+# NVMe drives have no numbered attributes; their failure signs, from the health log: the critical warning bits, media
+# and data integrity errors, and spare blocks used up (100 - Available Spare). "Error Information Log Entries" is left
+# out: it counts rejected commands too, and rises on healthy drives.
 
 die() { echo "disk-burnin: $*" >&2; exit 2; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root (the services do)"; }
@@ -37,9 +41,22 @@ say() { echo "disk-burnin: $*"; }
 # every call goes through smart(), which never fails, so pipefail and errexit see only real errors.
 smart() { smartctl "$@" 2>/dev/null || true; }
 
+# True for an NVMe device (by-id names resolve to /dev/nvmeXnY).
+is_nvme() { [[ $(basename "$(readlink -f "$1")") == nvme* ]]; }
+
 snapshot() { # <device> <state dir> <label>
   smart -x "$1" > "$2/smart-$3.txt"
-  smart -A "$1" | awk -v want=" ${KEY_ATTRS[*]} " '$1 ~ /^[0-9]+$/ && index(want, " " $1 " ") { print $1, $2, $10 }' > "$2/attrs-$3.txt" || true
+  if is_nvme "$1"; then
+    smart -A "$1" | awk -F: '
+      function num(v) { gsub(/[ ,%]/, "", v); return v }
+      function hex(v,  i, n) { v = tolower(num(v)); sub(/^0x/, "", v); n = 0
+        for (i = 1; i <= length(v); i++) n = n * 16 + index("0123456789abcdef", substr(v, i, 1)) - 1; return n }
+      /^Critical Warning:/                 { print "nvme_cw Critical_Warning", hex($2) }
+      /^Media and Data Integrity Errors:/  { print "nvme_media Media_Data_Integrity_Errors", num($2) }
+      /^Available Spare:/                  { print "nvme_spare_used Spare_Used_Percent", 100 - num($2) }' > "$2/attrs-$3.txt" || true
+  else
+    smart -A "$1" | awk -v want=" ${KEY_ATTRS[*]} " '$1 ~ /^[0-9]+$/ && index(want, " " $1 " ") { print $1, $2, $10 }' > "$2/attrs-$3.txt" || true
+  fi
 }
 
 # Prints each key attribute that rose between the two snapshots; returns 0 when none did, 1 when any did.
@@ -84,15 +101,32 @@ block_size_for() { # <device>
   echo "$bs"
 }
 
-self_test_running() { grep -q "Self-test routine in progress" <<< "$(smart -c "$1")"; }
-# The drive's own line on its running test, e.g. "90% of test remaining."
-test_progress() { smart -c "$1" | grep -A1 "Self-test execution status" | tail -1 | sed 's/^[[:space:]]*//' || true; }
+# ATA reports a running test in its capabilities ("Self-test routine in progress"); NVMe in its self-test log
+# ("Self-test status: Extended self-test in progress (37% completed)"; smartctl 7.5, nvmeprint.cpp).
+self_test_running() {
+  if is_nvme "$1"; then grep -q -E "^Self-test status: (Short|Extended|Vendor specific) self-test in progress" <<< "$(smart -l selftest "$1")"
+  else grep -q "Self-test routine in progress" <<< "$(smart -c "$1")"; fi
+}
+# The drive's own line on its running test, e.g. "90% of test remaining." (ATA) or "37% completed" (NVMe).
+test_progress() {
+  if is_nvme "$1"; then smart -l selftest "$1" | sed -n 's/^Self-test status: .*(\([0-9]*% completed\)).*/\1/p' || true
+  else smart -c "$1" | grep -A1 "Self-test execution status" | tail -1 | sed 's/^[[:space:]]*//' || true; fi
+}
+# The newest self-test log entry: ATA's "# 1" line, NVMe's entry 0 under its "Num  Test_Description" header.
+latest_self_test() {
+  if is_nvme "$1"; then smart -l selftest "$1" | awk '/^Num +Test_Description/ { getline; sub(/^ *0 +/, ""); print; exit }'
+  else smart -l selftest "$1" | awk '/^# 1 / { sub(/^# 1 +/, ""); print; exit }'; fi
+}
 
 smart_long() { # <disk by-id name>
   need_root
   local name=$1 dev=/dev/disk/by-id/$1 st=$STATE_ROOT/$1
   case "$name" in *-part[0-9]*) die "$name is a partition; the SMART test is of the whole disk";; esac
   [ -b "$dev" ] || die "$dev is not a block device (ls /dev/disk/by-id)"
+  if is_nvme "$dev"; then
+    grep -q -E "^Optional Admin Commands.* Self_Test" <<< "$(smart -c "$dev")" \
+      || die "$name does not support NVMe self-tests (no Self_Test in smartctl -c's Optional Admin Commands)"
+  fi
   mkdir -p "$st"; take_lock "$st" "$name"
   CUR_ST=$st; trap on_stop TERM INT HUP
   if [ "$(cat "$st/state" 2>/dev/null)" = interrupted ] || [ "$(cat "$st/state" 2>/dev/null)" = running ]; then
@@ -116,9 +150,9 @@ smart_long() { # <disk by-id name>
   done
   snapshot "$dev" "$st" after
   local result
-  result=$(smart -l selftest "$dev" | awk '/^# 1 / { sub(/^# 1 +/, ""); print; exit }')
+  result=$(latest_self_test "$dev")
   say "latest self-test: $result"
-  if [[ $result == *"Extended offline"*"Completed without error"* ]] && attrs_steady "$st"; then
+  if [[ $result == *"Extended"*"Completed without error"* ]] && attrs_steady "$st"; then
     echo passed > "$st/state"; say "PASSED: $name"
   else
     attrs_steady "$st" || true
