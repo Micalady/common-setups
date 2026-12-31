@@ -4,6 +4,8 @@
 #
 #   disk-burnin.sh smart-long <disk by-id name>     SMART extended self-test of the whole disk (reads only; ~27 h on 20 TB);
 #                                                   ATA (ata-...) or NVMe (nvme-..., a drive that lists Self_Test)
+#   disk-burnin.sh smart-short <disk by-id name>    SMART short self-test (about 2 minutes; the drive stays usable),
+#                                                   run in the terminal: the final check after the write tests
 #   disk-burnin.sh badblocks  <partition label>     one destructive write-and-read pass over an EMPTY partition
 #   disk-burnin.sh badblocks-disk <disk by-id name> the same over a whole BLANK disk (no partition table, nothing on it)
 #   disk-burnin.sh status                           every run's state, progress and SMART attribute changes
@@ -118,9 +120,15 @@ latest_self_test() {
   else smart -l selftest "$1" | awk '/^# 1 / { sub(/^# 1 +/, ""); print; exit }'; fi
 }
 
-smart_long() { # <disk by-id name>
+smart_long() { smart_test long "$1"; }
+smart_short() { smart_test short "$1"; }
+
+# A SMART self-test of <kind> long (extended) or short. The long test's record is <disk>, the short one's <disk>.short.
+smart_test() { # <long|short> <disk by-id name>
   need_root
-  local name=$1 dev=/dev/disk/by-id/$1 st=$STATE_ROOT/$1
+  local kind=$1 name=$2 dev=/dev/disk/by-id/$2 st word poll
+  if [ "$kind" = long ]; then st=$STATE_ROOT/$name; word=Extended; poll=$POLL_SECONDS
+  else st=$STATE_ROOT/$name.short; word=Short; poll=15; fi
   case "$name" in *-part[0-9]*) die "$name is a partition; the SMART test is of the whole disk";; esac
   [ -b "$dev" ] || die "$dev is not a block device (ls /dev/disk/by-id)"
   if is_nvme "$dev"; then
@@ -138,21 +146,22 @@ smart_long() { # <disk by-id name>
   if self_test_running "$dev"; then
     say "a self-test is already running on $name; following it"
   else
-    smart -t long "$dev" > /dev/null
-    self_test_running "$dev" || { echo failed > "$st/state"; die "the drive did not start its extended self-test (smartctl -c $dev)"; }
+    smart -t "$kind" "$dev" > /dev/null
+    sleep 2
+    self_test_running "$dev" || [ "$kind" = short ] || { echo failed > "$st/state"; die "the drive did not start its $kind self-test (smartctl -c $dev)"; }
   fi
   local minutes
-  minutes=$(smart -c "$dev" | awk '/Extended self-test routine/ { getline; if (match($0, /\(([ 0-9]+)\)/)) { print substr($0, RSTART + 1, RLENGTH - 2) + 0 }; exit }')
-  say "extended self-test of $name running; the drive estimates ${minutes:-?} minutes; checking every ${POLL_SECONDS}s"
+  minutes=$(smart -c "$dev" | awk -v w="$word" '$0 ~ w " self-test routine" { getline; if (match($0, /\(([ 0-9]+)\)/)) { print substr($0, RSTART + 1, RLENGTH - 2) + 0 }; exit }')
+  say "$kind self-test of $name running; the drive estimates ${minutes:-?} minutes; checking every ${poll}s"
   while self_test_running "$dev"; do
     say "$(test_progress "$dev")"
-    sleep "$POLL_SECONDS"
+    sleep "$poll"
   done
   snapshot "$dev" "$st" after
   local result
   result=$(latest_self_test "$dev")
   say "latest self-test: $result"
-  if [[ $result == *"Extended"*"Completed without error"* ]] && attrs_steady "$st"; then
+  if [[ $result == *"$word"*"Completed without error"* ]] && attrs_steady "$st"; then
     echo passed > "$st/state"; say "PASSED: $name"
   else
     attrs_steady "$st" || true
@@ -306,8 +315,9 @@ status() {
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 case "${1:-}" in
   smart-long) smart_long "${2:?usage: disk-burnin.sh smart-long <disk by-id name>}" ;;
+  smart-short) smart_short "${2:?usage: disk-burnin.sh smart-short <disk by-id name>}" ;;
   badblocks)  bad_blocks "${2:?usage: disk-burnin.sh badblocks <partition label>}" ;;
   badblocks-disk) bad_blocks_disk "${2:?usage: disk-burnin.sh badblocks-disk <disk by-id name>}" ;;
   status)     status ;;
-  *) echo "usage: disk-burnin.sh smart-long <disk by-id name> | badblocks <partition label> | badblocks-disk <disk by-id name> | status" >&2; exit 2 ;;
+  *) echo "usage: disk-burnin.sh smart-long <disk by-id name> | smart-short <disk by-id name> | badblocks <partition label> | badblocks-disk <disk by-id name> | status" >&2; exit 2 ;;
 esac

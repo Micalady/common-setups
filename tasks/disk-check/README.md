@@ -1,12 +1,14 @@
 # disk-check: testing a disk before trusting it with long-term storage
 
+**The procedure, step by step, is [`NEW-DRIVE-SOP.md`](NEW-DRIVE-SOP.md)** (her SOP, 2026-12-30). This file is the tools.
+
 `disk-checker.sh` is the original by-hand check; its last note was *"make it a service. Much like the copy job."* This
 folder now does that: the long tests run as systemd services, so a run of a day or more is checked on with
 `systemctl status`, `journalctl` and `disk-burnin.sh status` instead of a terminal left open.
 
 | File | What it does |
 | --- | --- |
-| `disk-burnin.sh` | `smart-long <disk>`, `badblocks <partition label>`, `badblocks-disk <disk>`, `status`. Each run's record is in `/var/lib/disk-burnin/<instance>/`: `state`, SMART snapshots before and after, the bad-block list and the progress log. |
+| `disk-burnin.sh` | `smart-long <disk>`, `smart-short <disk>` (the final check, about 2 minutes, in the terminal), `badblocks <partition label>`, `badblocks-disk <disk>`, `status`. Each run's record is in `/var/lib/disk-burnin/<instance>/`: `state`, SMART snapshots before and after, the bad-block list and the progress log. |
 | `disk-smart-long@.service` | The drive's SMART extended self-test, followed to the end. Reads only, and the machine stays usable. The instance is the disk's `/dev/disk/by-id` name, passed through `systemd-escape`. |
 | `partition-split.sh` | Splits the free space after a disk's one partition into two equal empty partitions, `business_storage` and `home_storage`. A plan only, unless `--apply`; it saves the partition table first. |
 | `disk-badblocks-disk@.service` | The same write pass over a whole BLANK disk, for a new disk before it is partitioned. The instance is the disk's `/dev/disk/by-id` name, through `systemd-escape`. |
