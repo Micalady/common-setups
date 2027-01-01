@@ -48,12 +48,12 @@ stick. A weak cell can be fenced off with `memmap=<size>$<address>` until the st
 The kernel's boot-time `memtest=4` and in-OS tests (`memshuffle.py`) can miss intermittent faults: on dc01 both passed
 while memtest86+ found bit 59 failing.
 
-## The record (2026-12-27 to 2026-12-30)
+## The record (2026-12-27 to 2027-01-01)
 
 | Drive / part | Machine | Result |
 | --- | --- | --- |
-| Seagate IronWolf Pro 20 TB (ST20000NT001, WYD2LD5H) | limser | step 1 passed; `retro_archive` (8 TB, data) step 3 clean; `business_storage` and `home_storage` (6 TB each) made 12-30, step 2b running; step 4 (`retro_archive`'s free space) and step 5 to follow |
-| WD Ultrastar 20 TB (WUH722020CLE6L4, T0HV1MNH) | workstation | step 1 passed (new: 0 hours); step 2a running |
+| Seagate IronWolf Pro 20 TB (ST20000NT001, WYD2LD5H) | limser | step 1 passed; `retro_archive` (8 TB, data) step 3 clean; `business_storage` and `home_storage` (6 TB each) made 12-30, `business_storage` step 2b passed 12-31 (0 bad blocks), now LUKS + btrfs at limser's `/srv/business`; `home_storage` step 2b, step 4 (`retro_archive`'s free space) and step 5 to follow |
+| WD Ultrastar 20 TB (WUH722020CLE6L4, T0HV1MNH) | workstation | step 1 passed (new: 0 hours); step 2a passed 12-31 (37 segments, 8192-byte blocks, 0 bad blocks, 2 d 1 h); step 5 passed 01-01: cleared for use |
 | Seagate 8 TB (ST8000DM004, ZR16194D) | workstation | step 1 passed |
 | Intel 660p 2 TB NVMe | workstation | step 1 passed |
 | WD_BLACK SN850X 4 TB NVMe x2 (one is Extra Storage) | workstation | step 1 passed, both |
